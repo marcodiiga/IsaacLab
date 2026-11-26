@@ -1082,7 +1082,7 @@ Submission differs by backend, but the collection interface is the same:
         joint ordering is active.
     * - OVPhysX
       - The Isaac Lab-managed path submits processed position, velocity, and effort buffers,
-        including delayed implicit commands, through ``set_attribute`` tensor bindings. The native
+        including delayed implicit commands, through ``OvPhysxView.set_attribute`` writes. The native
         path uses the shared host adapter during ``write_data_to_sim()`` and submits raw position
         and velocity targets plus the adapter's effort output, including feed-forward effort.
         ``applied_effort`` remains telemetry. Raw setter writes are mirrored into the binding

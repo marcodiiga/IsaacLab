@@ -849,9 +849,10 @@ def _body_wrench_to_world_ordered(
 
 
 """
-Native-mask scatter kernels (mirrors Newton; the OVPhysX wheel's ``binding.write`` natively
-supports a boolean mask via the ``mask=`` argument, so the ``*_mask`` setters update the cache
-in-place and pass the mask straight through to the wheel without a ``torch.nonzero`` round-trip).
+Native-mask scatter kernels (mirrors Newton; the OVPhysX view's ``set_attribute`` takes a boolean
+instance mask via the ``mask=`` argument and turns it into the row mask of a commit, so the ``*_mask``
+setters update the cache in-place and pass the mask straight through without a ``torch.nonzero``
+round-trip).
 """
 
 

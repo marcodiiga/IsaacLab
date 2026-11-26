@@ -90,8 +90,8 @@ class RigidObjectCollectionData(BaseRigidObjectCollectionData):
         self._sim_timestamp = 0.0
         self._is_primed = False
         # Body-major read scratch buffers (keyed by tensor_type). Allocated on the binding's own
-        # device — pinned host for CPU-only bindings, GPU for the rest — so ``binding.read(scratch)``
-        # never crosses devices.
+        # device — pinned host for CPU-only bindings, GPU for the rest — so a binding read into the
+        # scratch never crosses devices (the view does not stage between CPU and GPU).
         self._cpu_staging_buffers: dict[int, wp.array] = {}
 
         # Read num_instances from the LINK_POSE binding. The native fused multi-prim binding lays
@@ -968,7 +968,7 @@ class RigidObjectCollectionData(BaseRigidObjectCollectionData):
             tensor_type: The TensorType constant identifying which simulation buffer.
 
         Returns:
-            The cached :class:`TensorBinding`, or ``None`` if not available.
+            The view's cached binding, or ``None`` if not available.
         """
         return self._view.try_binding_for(tensor_type)
 
@@ -985,7 +985,7 @@ class RigidObjectCollectionData(BaseRigidObjectCollectionData):
 
         Args:
             tensor_type: TensorType key (used as cache key).
-            binding: The fused :class:`TensorBinding` whose shape the scratch
+            binding: The view's fused binding whose shape the scratch
                 must match.
 
         Returns:

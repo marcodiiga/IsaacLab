@@ -69,9 +69,10 @@ class Articulation(BaseArticulation):
     articulation root prim and creates the corresponding articulation in the physics engine. The
     articulation root prim can be specified using the :attr:`AssetBaseCfg.prim_path` attribute.
 
-    OVPhysX exposes per-tensor-type :class:`ovphysx.TensorBinding` objects rather than a single
-    opaque view; binding handles are created eagerly in :meth:`_initialize_impl` and reused across
-    reads and writes. CPU-only bindings (mass, CoM, inertia, joint properties)
+    State is read and written through an :class:`~isaaclab_ov.sim.views.OvPhysxView`, which keeps
+    OVPhysX queries for the articulation's objects and exchanges data with ``PhysX.read`` and
+    ``PhysX.write``. Its per-attribute bindings are created eagerly in :meth:`_initialize_impl` and
+    reused across reads and writes. CPU-only tensors (mass, CoM, inertia, joint properties)
     are routed through pinned-host staging buffers managed by :class:`ArticulationData`.
 
     .. _`USD ArticulationRootAPI`: https://openusd.org/dev/api/class_usd_physics_articulation_root_a_p_i.html
@@ -94,8 +95,8 @@ class Articulation(BaseArticulation):
             cfg: A configuration instance.
         """
         super().__init__(cfg)
-        # the binding manager is created in ``_initialize_impl``; it owns all
-        # TensorBinding creation, caching, and the CPU/GPU device policy.
+        # the view is created in ``_initialize_impl``; it owns the per-attribute
+        # bindings, their caching, and the CPU/GPU device policy.
         self._root_view: OvPhysxView | None = None
 
     """
@@ -160,7 +161,7 @@ class Articulation(BaseArticulation):
         """Root view for the asset.
 
         On OVPhysX this is an :class:`~isaaclab_ov.sim.views.OvPhysxView`: a
-        string-keyed binding manager over the per-tensor-type ``TensorBinding`` handles,
+        string-keyed view that reads and writes packed tensors through OVPhysX queries,
         rather than the single opaque view object used by the PhysX and Newton backends.
         Address attributes by their lowercased ``TensorType`` name (e.g.
         ``root_view.get_attribute("articulation_dof_stiffness")``) or by the
@@ -3837,7 +3838,7 @@ class Articulation(BaseArticulation):
         """Push the cached spatial-tendon properties to the simulation in a single batch.
 
         Mirrors :meth:`write_fixed_tendon_properties_to_sim_index` for
-        spatial tendons.  Only the four wheel-supported tensor types are
+        spatial tendons.  Only the four spatial-tendon tensor types the view maps are
         written; ``ARTICULATION_SPATIAL_TENDON_LIMIT`` and
         ``ARTICULATION_SPATIAL_TENDON_REST_LENGTH`` are forward-compat
         stubs.
@@ -3900,18 +3901,17 @@ class Articulation(BaseArticulation):
             resolve_kwargs = {"predicate": has_articulation_root_api, "expected_num_matches": 1}
             root_matches = sim_utils.resolve_matching_prims_from_source(self.cfg.prim_path, **resolve_kwargs)
             _, root_prim_path_expr = root_matches[0]
-        # Validate the prim exists on the live stage -- ``create_tensor_binding`` silently
-        # returns a 0-count binding when the pattern matches nothing, surfacing as obscure
-        # AttributeErrors deep in property accessors. Also stash the concrete source-side
-        # root path for tendon discovery downstream.
+        # Validate the prim exists on the live stage, so a wrong path fails here with the
+        # expression it came from rather than later inside the view. Also stash the concrete
+        # source-side root path for tendon discovery downstream.
         stage = self._sim.stage
         first_match = sim_utils.find_first_matching_prim(root_prim_path_expr, stage=stage)
         if first_match is None:
             raise RuntimeError(f"Failed to find articulation root prim at '{root_prim_path_expr}'.")
         self._articulation_root_path = first_match.GetPath().pathString
 
-        # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder; ovphysx
-        # ``create_tensor_binding`` expects fnmatch globs.
+        # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder;
+        # :class:`OvPhysxView` expects fnmatch globs.
         pattern = re.sub(r"\{ENV_REGEX_NS\}", "*", root_prim_path_expr)
         pattern = sim_utils.path_expr_to_glob(pattern)
         self._binding_pattern = pattern
@@ -4165,20 +4165,18 @@ class Articulation(BaseArticulation):
                     logger.debug("Could not parse in-memory USD stage for tendon names", exc_info=True)
 
     def _get_binding(self, tensor_type: int):
-        """Return a cached TensorBinding, creating it on first access.
+        """Return the view's cached binding, creating it on first access.
 
-        Bindings are lightweight handles (a pointer + shape metadata into
-        PhysX's shared GPU buffer).  Creating one does NOT allocate new GPU
-        memory -- the underlying simulation buffers are allocated once by PhysX
-        regardless of how many bindings point into them.  Still, we defer
-        creation so that tensor types the user never queries are never looked up.
+        A binding holds the row map and shape of one packed tensor; the view's OVPhysX
+        queries are shared by every binding of the same object type. Creation is
+        deferred so that tensor types the user never queries are never looked up.
 
         Args:
             tensor_type: The TensorType constant identifying which simulation
                 buffer to bind (e.g. :attr:`~isaaclab_ov.tensor_types.ROOT_POSE`).
 
         Returns:
-            A TensorBinding object, or ``None`` if the binding could not be created.
+            The view's binding, or ``None`` if the tensor type does not apply to these prims.
         """
         return self._root_view.try_binding_for(tensor_type)
 

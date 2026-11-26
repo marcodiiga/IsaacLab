@@ -165,12 +165,16 @@ class OvPhysxActuatorControl(ArticulationActuatorControl):
             effort = user_effort
             pos_target = user_pos_target
             vel_target = user_vel_target
+        # The commands that change every step go to the simulation in one call.
+        commands = []
         if write_effort:
-            articulation._root_view.set_attribute(TT.DOF_ACTUATION_FORCE, effort)
+            commands.append((TT.DOF_ACTUATION_FORCE, effort))
         if write_pos:
-            articulation._root_view.set_attribute(TT.DOF_POSITION_TARGET, pos_target)
+            commands.append((TT.DOF_POSITION_TARGET, pos_target))
         if write_vel:
-            articulation._root_view.set_attribute(TT.DOF_VELOCITY_TARGET, vel_target)
+            commands.append((TT.DOF_VELOCITY_TARGET, vel_target))
+        if commands:
+            articulation._root_view.set_attributes(commands)
 
     def _command_buffers(
         self,

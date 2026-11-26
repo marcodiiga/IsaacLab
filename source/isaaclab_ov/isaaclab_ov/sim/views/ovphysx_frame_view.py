@@ -273,7 +273,8 @@ class OvPhysxFrameView(BaseFrameView):
     frame (``body_index = WORLD_BODY_INDEX``) and ``site_local`` stores the prim's
     USD world transform.
 
-    Body world poses are read through an OVPhysX ``RIGID_BODY_POSE`` tensor binding.
+    Body world poses are read through the ``RIGID_BODY_POSE`` binding of an
+    :class:`~isaaclab_ov.sim.views.OvPhysxView`.
     A view of the body itself supports reads; writes remain owned by the asset API.
 
     World poses are computed on GPU as ``body_q[body_index] * site_local`` via
@@ -376,10 +377,10 @@ class OvPhysxFrameView(BaseFrameView):
         self._initialize_impl(physx)
 
     def _initialize_impl(self, physx: Any) -> None:
-        """Resolve prims to rigid-body ancestors and create a RIGID_BODY_POSE tensor binding.
+        """Resolve prims to rigid-body ancestors and create a RIGID_BODY_POSE binding.
 
         Site discovery reads authored sources and expands their declared destinations.
-        Native bindings provide the row mapping for those bodies, independent of USD copies.
+        The binding's prim paths provide the row mapping for those bodies, independent of USD copies.
         """
         from isaaclab_ov import tensor_types as TT  # noqa: PLC0415
         from isaaclab_ov.sim.views.ovphysx_view import OvPhysxView  # noqa: PLC0415
@@ -565,7 +566,7 @@ class OvPhysxFrameView(BaseFrameView):
             )
 
     def _current_body_q(self) -> wp.array:
-        """Refresh and return the body-pose array sourced from the OVPhysX tensor binding.
+        """Refresh and return the body-pose array read through the view's pose binding.
 
         Reads ``RIGID_BODY_POSE`` data into ``self._pose_buf`` and returns a
         ``wp.transformf`` view. When no rigid-body ancestors were resolved at

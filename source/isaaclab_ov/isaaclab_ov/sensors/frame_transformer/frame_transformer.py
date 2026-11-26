@@ -39,7 +39,7 @@ class FrameTransformer(BaseFrameTransformer):
     Both the source frame (:attr:`FrameTransformerCfg.prim_path`) and target frames
     (:attr:`FrameTransformerCfg.target_frames`) must attach to rigid bodies — either
     articulation links or standalone rigid bodies. The two cases are handled uniformly
-    via ``TT.RIGID_BODY_POSE`` tensor bindings.
+    via ``TT.RIGID_BODY_POSE`` bindings of :class:`~isaaclab_ov.sim.views.OvPhysxView` objects.
 
     Per-frame offsets (position + quaternion) are applied to the source and to each target.
     The relative transforms are computed on GPU by the same warp kernel the PhysX backend uses.

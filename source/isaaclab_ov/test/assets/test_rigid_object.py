@@ -36,6 +36,7 @@ from isaaclab_isaacsim.sim.spawners.materials import PhysxRigidBodyMaterialCfg  
 from isaaclab_ov import tensor_types as TT  # noqa: E402
 from isaaclab_ov.assets import RigidObject, RigidObjectCollection  # noqa: E402
 from isaaclab_ov.physics import OvPhysxCfg  # noqa: E402
+from isaaclab_ov.sim.views import OvPhysxView  # noqa: E402
 
 import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab import cloner  # noqa: E402
@@ -207,21 +208,18 @@ def test_heterogeneous_clone_contacts_and_indexed_state(device, scene_variant, f
             heights = positions[:, 2].reshape(2, 3)
             torch.testing.assert_close(heights[:, 1:], heights[:, :1].expand(-1, 2), atol=1e-5, rtol=0.0)
 
-        # Lift one resting body; an independent exact-path binding detects a write to the wrong body.
+        # Lift one resting body; an independent view over the exact paths detects a write to the wrong body.
         selected = torch.tensor([3], device=device)
         pose = obj.data.root_pose_w.torch[selected].clone()
         pose[:, 2] = 3.0
         obj.write_root_pose_to_sim(pose, env_ids=selected)
         sim.step()
         scene.update(sim.get_physics_dt())
-        binding = sim.backend_manager.get_physx_instance().create_tensor_binding(
-            prim_paths=expected_paths, tensor_type=TT.RIGID_BODY_POSE
-        )
+        exact = OvPhysxView(sim.backend_manager.get_physx_instance(), prim_paths=expected_paths, device=device)
         try:
-            actual = torch.empty(binding.shape, device=device)
-            binding.read(actual)
+            actual = wp.to_torch(exact.get_attribute(TT.RIGID_BODY_POSE)).clone()
         finally:
-            binding.destroy()
+            exact.close()
         expected_height = torch.full((scene.num_envs,), 0.2, device=device)
         expected_height[selected] = 3.0
         torch.testing.assert_close(actual[:, 2], expected_height, atol=0.02, rtol=0.0)

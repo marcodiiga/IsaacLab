@@ -25,7 +25,6 @@ from isaaclab.utils.warp import ProxyArray
 from isaaclab.utils.warp.memory import resolve_1d_indices, resolve_ids
 
 from isaaclab_ov import tensor_types as TT
-from isaaclab_ov.sim.views.ovphysx_view import OvPhysxView
 
 from .deformable_object_data import DeformableObjectData
 from .kernels import (
@@ -35,7 +34,12 @@ from .kernels import (
     write_nodal_vec3f_to_buffer,
     write_nodal_vec4f_to_buffer,
 )
-from .views import OvPhysxDeformableBodyView
+from .views import (
+    OvPhysxDeformableBodyView,
+    OvPhysxDeformableMaterialView,
+    exported_stage_world_transforms,
+    usd_world_transforms,
+)
 
 if TYPE_CHECKING:
     from isaaclab.assets.deformable_object.deformable_object_cfg import DeformableObjectCfg
@@ -51,8 +55,7 @@ class DeformableObject(BaseDeformableObject):
     per-node kinematic targets. OVPhysX surface deformables do not support those
     targets and reject target writes with the same error as the PhysX backend.
 
-    OVPhysX deformable tensor bindings are supported only on CUDA simulation
-    devices.
+    OVPhysX serves deformable bodies only on CUDA simulation devices.
     """
 
     cfg: DeformableObjectCfg
@@ -72,7 +75,7 @@ class DeformableObject(BaseDeformableObject):
         self._DTYPE_TO_TORCH_TRAILING_DIMS = {**self._DTYPE_TO_TORCH_TRAILING_DIMS, vec6f: (6,)}
         self._deformable_type: str | None = None
         self._root_physx_view: OvPhysxDeformableBodyView | None = None
-        self._material_physx_view: OvPhysxView | None = None
+        self._material_physx_view: OvPhysxDeformableMaterialView | None = None
 
     @property
     def data(self) -> DeformableObjectData:
@@ -113,7 +116,7 @@ class DeformableObject(BaseDeformableObject):
         return self.root_view
 
     @property
-    def material_physx_view(self) -> OvPhysxView | None:
+    def material_physx_view(self) -> OvPhysxDeformableMaterialView | None:
         """Optional deformable material view for direct OVPhysX tensor access."""
         return self._material_physx_view
 
@@ -426,6 +429,7 @@ class DeformableObject(BaseDeformableObject):
                 simulation_nodal_position_type=self._sim_nodal_position_type,
                 simulation_element_indices_type=self._sim_element_indices_type,
                 collision_element_indices_type=self._collision_element_indices_type,
+                world_transforms=self._simulation_mesh_world_transforms,
             )
         except Exception as error:
             raise RuntimeError(
@@ -452,7 +456,7 @@ class DeformableObject(BaseDeformableObject):
                 TT.DEFORMABLE_MATERIAL_BENDING_DAMPING,
             ]
             try:
-                self._material_physx_view = OvPhysxView(
+                self._material_physx_view = OvPhysxDeformableMaterialView(
                     physx_instance,
                     pattern=material_pattern,
                     device="cpu",
@@ -508,12 +512,11 @@ class DeformableObject(BaseDeformableObject):
         self._data.default_nodal_state_w = ProxyArray(default_nodal_state)
 
         if self._deformable_type == "volume":
-            target_values = self.root_view.get_attribute(self._sim_kinematic_target_type)
-            target_values = target_values.view(wp.vec4f).reshape((self.num_instances, self.max_sim_vertices_per_body))
+            # Every node starts free (w = 1) with a zero target. This write also sets the bodies up
+            # for kinematic targets; OVPhysX serves target reads only for bodies set up this way.
             kinematic_targets = wp.zeros(
                 (self.num_instances, self.max_sim_vertices_per_body), dtype=wp.vec4f, device=self.device
             )
-            wp.copy(kinematic_targets, target_values)
             wp.launch(
                 set_kinematic_flags_to_one,
                 dim=self.num_instances * self.max_sim_vertices_per_body,
@@ -524,6 +527,18 @@ class DeformableObject(BaseDeformableObject):
             self.root_view.set_attribute(self._sim_kinematic_target_type, kinematic_targets.view(wp.float32))
         else:
             self._data.nodal_kinematic_target = None
+
+    def _simulation_mesh_world_transforms(self, prim_paths: list[str]) -> np.ndarray:
+        """Return the world transforms the simulation placed these simulation-mesh prims with.
+
+        OVPhysX fixes each body's mesh frame from the stage it was created from. That is the stage
+        the physics manager exported, which also holds clone destinations absent from the authoring
+        stage, so the prims are composed from it, limited to ``prim_paths``.
+        """
+        stage_usda = getattr(self._backend_manager, "_stage_usda", None)
+        if stage_usda is None:
+            return usd_world_transforms(sim_utils.get_current_stage(), prim_paths)
+        return exported_stage_world_transforms(stage_usda, prim_paths)
 
     def _resolve_env_ids(self, env_ids: Sequence[int] | torch.Tensor | wp.array(dtype=wp.int32) | None) -> wp.array(
         dtype=wp.int32

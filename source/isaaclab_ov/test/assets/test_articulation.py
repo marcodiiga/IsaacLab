@@ -50,6 +50,7 @@ from isaaclab_ov.assets.articulation import actuator_control  # noqa: E402
 from isaaclab_ov.assets.articulation.actuator_control import OvPhysxActuatorControl  # noqa: E402
 from isaaclab_ov.assets.articulation.articulation_data import ArticulationData  # noqa: E402
 from isaaclab_ov.physics import OvPhysxCfg, OvPhysxManager  # noqa: E402
+from isaaclab_ov.sim.views import OvPhysxView  # noqa: E402
 from isaaclab_ov.test.fixtures.views import MockOvPhysxBindingSet  # noqa: E402
 
 import isaaclab.sim as sim_utils  # noqa: E402
@@ -769,15 +770,14 @@ def test_heterogeneous_articulation_clone_indexed_state(device, variant, tmp_pat
         expected[selected] = positions
         torch.testing.assert_close(robot.data.joint_pos.torch, expected, atol=1e-4, rtol=0.0)
         for env_id in range(scene.num_envs):
-            binding = sim.backend_manager.get_physx_instance().create_tensor_binding(
-                pattern=f"/World/envs/env_{env_id}/Robot", tensor_type=TT.DOF_POSITION
+            exact = OvPhysxView(
+                sim.backend_manager.get_physx_instance(), pattern=f"/World/envs/env_{env_id}/Robot", device=device
             )
             try:
-                actual = torch.empty(binding.shape, device=device)
-                binding.read(actual)
+                actual = wp.to_torch(exact.get_attribute(TT.DOF_POSITION))
                 torch.testing.assert_close(actual, expected[env_id : env_id + 1], atol=1e-4, rtol=0.0)
             finally:
-                binding.destroy()
+                exact.close()
 
 
 @pytest.mark.parametrize("device", test_devices(DeviceScope.CPU))
@@ -945,8 +945,8 @@ def test_articulation_joint_and_body_properties_round_trip(scene: _ArticulationS
 def test_set_material_properties(scene: _ArticulationScene) -> None:
     """Randomize per-shape articulation materials through the OVPhysX material event.
 
-    OVPhysX exposes per-collision-shape material as the
-    ``articulation_shape_friction_and_restitution`` tensor binding (shape ``[N, S, 3]`` =
+    The OVPhysX backend exposes per-collision-shape material as the
+    ``articulation_shape_friction_and_restitution`` tensor (shape ``[N, S, 3]`` =
     static friction, dynamic friction, restitution), addressed through the
     :class:`~isaaclab_ov.sim.views.OvPhysxView`. The binding is CPU-native, so the
     buffer lives in host memory.

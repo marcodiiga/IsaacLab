@@ -202,7 +202,7 @@ class _FakeBodyView:
         indices: wp.array(dtype=wp.int32) | None = None,
         mask: wp.array(dtype=wp.bool) | None = None,
     ) -> None:
-        assert indices is None or indices.is_contiguous  # Required by the OVPhysX DLPack binding.
+        assert indices is None or indices.is_contiguous  # The view reads indices as one contiguous array.
         self.last_indices = indices
         if tensor_type in (TT.DEFORMABLE_SIM_NODAL_POSITION, TT.SURFACE_DEFORMABLE_SIM_POSITION):
             self.position_write_count += 1
@@ -488,42 +488,62 @@ def test_surface_debug_visualization_uses_below_ground_sentinel():
     torch.testing.assert_close(asset.target_visualizer.positions, torch.tensor([[0.0, 0.0, -10.0]]))
 
 
-class _MixedTopologyBinding:
-    """Padded simulation connectivity with five nodes in one body and four in another."""
+class _FakeDeformableReadPhysx:
+    """OVPhysX stand-in serving one read of five-node and four-node volume bodies.
 
-    _SHAPES = {
-        TT.DEFORMABLE_SIM_NODAL_POSITION: (2, 5, 3),
-        TT.DEFORMABLE_SIM_ELEMENT_INDICES: (2, 2, 4),
-        TT.DEFORMABLE_COLLISION_ELEMENT_INDICES: (2, 6, 4),
-    }
+    It answers ``query`` and ``read`` the way OVPhysX serves deformables: an array group per
+    attribute, with one tensor per simulation-mesh prim and row *i* belonging to prim *i*.
+    """
 
-    def __init__(self, tensor_type: int):
-        self._tensor_type = tensor_type
-        self.shape = self._SHAPES[tensor_type]
-        float_dtype = tensor_type == TT.DEFORMABLE_SIM_NODAL_POSITION
-        self.dtype = SimpleNamespace(code=2 if float_dtype else 0, bits=32, lanes=1)
-        self.count = self.shape[0]
-        self.prim_paths = [f"/World/env_{index}/Soft" for index in range(self.count)]
+    _PATHS = ("/World/env_0/Soft", "/World/env_1/Soft")
+    _NODE_COUNTS = (5, 4)
+    _ELEMENTS = {"simElementIndices": 2, "collisionElementIndices": 6}
 
-    def read(self, values: wp.array) -> None:
-        if self._tensor_type == TT.DEFORMABLE_SIM_ELEMENT_INDICES:
-            connectivity = [[[0, 1, 2, 3], [1, 2, 3, 4]], [[0, 1, 2, 3], [0, 0, 0, 0]]]
-            wp.copy(values, wp.array(connectivity, dtype=wp.int32, device="cpu"))
-        elif self._tensor_type == TT.DEFORMABLE_COLLISION_ELEMENT_INDICES:
-            wp.copy(values, wp.full(self.shape, value=4, dtype=wp.int32, device="cpu"))
+    def query(self, object_type, **kwargs):
+        dictionary = SimpleNamespace(
+            get_paths=lambda prim_list: [SimpleNamespace(raw_id=index + 1) for index in range(len(self._PATHS))],
+            path_to_string=lambda path: self._PATHS[int(path.raw_id) - 1],
+            token_to_string=lambda token: token.name,
+        )
+        query = SimpleNamespace(dictionary=dictionary, close=lambda: None)
+        return SimpleNamespace(wait=lambda: query)
+
+    def read(self, query, names, **kwargs):
+        groups = []
+        for name in names:
+            if name in ("points", "restPoints"):
+                tensors = [wp.zeros((count, 3), dtype=wp.float32, device="cpu") for count in self._NODE_COUNTS]
+            else:
+                tensors = [wp.zeros((self._ELEMENTS[name], 4), dtype=wp.int32, device="cpu") for _ in self._PATHS]
+            groups.append(
+                SimpleNamespace(
+                    attribute=SimpleNamespace(raw_id=len(groups) + 1, name=name),
+                    is_delete=False,
+                    tensors=tensors,
+                    prim_list=SimpleNamespace(raw_id=1),
+                    prim_offset=0,
+                    prim_count=len(self._PATHS),
+                )
+            )
+        pending = iter(groups)
+        result = SimpleNamespace(
+            fetch_next=lambda: SimpleNamespace(wait=lambda: next(pending, None)), close=lambda: None
+        )
+        return SimpleNamespace(wait=lambda: result)
 
 
 @pytest.mark.usefixtures("host_shell")
 def test_volume_view_rejects_mixed_simulation_node_counts():
-    physx = SimpleNamespace(
-        create_tensor_binding=lambda *, tensor_type, pattern=None: _MixedTopologyBinding(tensor_type)
-    )
     with pytest.raises(ValueError, match=r"uniform simulation-node counts.*\[5, 4\]"):
         OvPhysxDeformableBodyView(
-            physx,
+            _FakeDeformableReadPhysx(),
             pattern="/World/env_*/Soft",
             device="cpu",
-            tensor_types=list(_MixedTopologyBinding._SHAPES),
+            tensor_types=[
+                TT.DEFORMABLE_SIM_NODAL_POSITION,
+                TT.DEFORMABLE_SIM_ELEMENT_INDICES,
+                TT.DEFORMABLE_COLLISION_ELEMENT_INDICES,
+            ],
             eager=True,
             simulation_nodal_position_type=TT.DEFORMABLE_SIM_NODAL_POSITION,
             simulation_element_indices_type=TT.DEFORMABLE_SIM_ELEMENT_INDICES,
@@ -698,6 +718,47 @@ def test_set_kinematic_targets():
                 assert torch.all(deformable.data.root_pos_w.torch[1:, 2] < default_root_pos[1:, 2])
 
 
+@pytest.mark.parametrize("deformable_type", ["volume", "surface"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="OVPhysX deformables require CUDA")
+def test_nodal_positions_are_world_frame_for_rotated_bodies(deformable_type: str):
+    """Positions, rest positions and their writes are world-frame for bodies placed away from the origin."""
+    spawn = (
+        pre_tetrahedralized_deformable_spawn_cfg()
+        if deformable_type == "volume"
+        else pretriangulated_surface_deformable_spawn_cfg()
+    )
+    rotation = Gf.Rotation(Gf.Vec3d(1.0, 2.0, 3.0).GetNormalized(), 40.0).GetQuat()
+    initial_rot = (*rotation.GetImaginary(), rotation.GetReal())
+    with _ovphysx_sim_context(device="cuda:0", gravity_enabled=False) as sim:
+        deformable = _generate_deformable_scene(spawn, height=1.5, initial_rot=initial_rot)
+        sim.reset()
+
+        stage = sim_utils.get_current_stage()
+        xform_cache = UsdGeom.XformCache()
+        expected = []
+        for prim_path in deformable.root_view.prim_paths:
+            prim = stage.GetPrimAtPath(prim_path)
+            local_to_world = xform_cache.GetLocalToWorldTransform(prim)
+            points = prim.GetAttribute("omniphysics:restShapePoints").Get()
+            expected.append([tuple(local_to_world.Transform(Gf.Vec3d(point))) for point in points])
+        expected = torch.tensor(expected, dtype=torch.float32, device=sim.device)
+        torch.testing.assert_close(deformable.data.nodal_pos_w.torch, expected, atol=1e-5, rtol=0.0)
+        rest_type = (
+            TT.DEFORMABLE_REST_NODAL_POSITION if deformable_type == "volume" else TT.SURFACE_DEFORMABLE_REST_POSITION
+        )
+        rest_positions = wp.to_torch(deformable.root_view.get_attribute(rest_type))
+        torch.testing.assert_close(rest_positions, expected.cpu(), atol=1e-5, rtol=0.0)
+
+        moved = expected + torch.tensor([0.1, -0.2, 0.3], device=sim.device)
+        deformable.write_nodal_pos_to_sim_index(moved)
+        position_type = (
+            TT.DEFORMABLE_SIM_NODAL_POSITION if deformable_type == "volume" else TT.SURFACE_DEFORMABLE_SIM_POSITION
+        )
+        torch.testing.assert_close(
+            wp.to_torch(deformable.root_view.get_attribute(position_type)), moved, atol=1e-5, rtol=0.0
+        )
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="OVPhysX deformables require CUDA")
 def test_volume_deformable_reads_writes_targets_materials_and_steps():
     """Exercise authored volume state, topology, targets, materials, and stepping."""
@@ -770,6 +831,7 @@ def test_volume_deformable_reads_writes_targets_materials_and_steps():
         assert targets is not None
         assert targets.torch.shape == (2, 5, 4)
         torch.testing.assert_close(targets.torch[..., 3], torch.ones_like(targets.torch[..., 3]))
+        torch.testing.assert_close(targets.torch[..., :3], torch.zeros_like(targets.torch[..., :3]))
         updated_targets = targets.torch[1:2].clone()
         updated_targets[..., :3] = readback_pos[1:2] + torch.tensor([0.0, 0.0, 0.03], device=sim.device)
         updated_targets[..., 3] = 0.0
@@ -800,7 +862,7 @@ def test_volume_deformable_reads_writes_targets_materials_and_steps():
         material_view.set_attribute(
             TT.DEFORMABLE_MATERIAL_YOUNGS_MODULUS,
             wp.from_torch(updated_youngs),
-            # OvPhysX CPU-native material bindings require host-resident indices.
+            # OVPhysX keeps deformable material properties in CPU memory, so the indices are host-resident.
             indices=wp.array([1], dtype=wp.int32, device="cpu"),
         )
         torch.testing.assert_close(
@@ -812,7 +874,7 @@ def test_volume_deformable_reads_writes_targets_materials_and_steps():
             deformable.update(sim.cfg.dt)
         _assert_finite_deformable_state(deformable)
 
-        # A forced re-warm replaces the attached stage, so the deformable bindings are rebuilt.
+        # A forced re-warm replaces the attached stage, so the deformable views are rebuilt.
         original_view = deformable.root_view
         original_binding = original_view.binding_for(TT.DEFORMABLE_SIM_NODAL_POSITION)
         sim.backend_manager._warmup_done = False
@@ -917,7 +979,7 @@ def test_surface_deformable_reads_writes_materials_and_steps():
         material_view.set_attribute(
             TT.DEFORMABLE_MATERIAL_BENDING_DAMPING,
             wp.from_torch(updated_bending_damping),
-            # OvPhysX CPU-native material bindings require host-resident indices.
+            # OVPhysX keeps deformable material properties in CPU memory, so the indices are host-resident.
             indices=wp.array([0], dtype=wp.int32, device="cpu"),
         )
         torch.testing.assert_close(
@@ -972,6 +1034,10 @@ def test_heterogeneous_mixed_deformable_rigid_scene_materializes_missing_targets
         assert deformable.root_view.count == num_envs, deformable.root_view.prim_paths
         assert deformable.material_physx_view is not None
         assert deformable.material_physx_view.count == num_envs
+        # Every environment holds the same body at the same offset from its origin, including the
+        # destinations that exist only in the stage exported to the simulation.
+        offsets = deformable.data.nodal_pos_w.torch.mean(dim=1) - scene.env_origins
+        torch.testing.assert_close(offsets, offsets[:1].expand_as(offsets), atol=1e-5, rtol=0.0)
         assert shape.num_instances == num_envs
         assert shape.root_view.count == num_envs, shape.root_view.prim_paths
         runtime_paths = shape.root_view.prim_paths

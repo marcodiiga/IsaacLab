@@ -34,8 +34,8 @@ logger = logging.getLogger(__name__)
 class JointWrenchSensor(BaseJointWrenchSensor):
     """OVPhysX joint reaction wrench sensor.
 
-    The sensor reads OVPhysX's incoming joint wrench (a PhysX-backed tensor
-    binding of type :data:`~isaaclab_ov.tensor_types.LINK_INCOMING_JOINT_FORCE`)
+    The sensor reads OVPhysX's incoming joint wrench (the
+    :data:`~isaaclab_ov.tensor_types.LINK_INCOMING_JOINT_FORCE` binding of an OVPhysX view)
     for every articulation link and exposes the linear force [N] and angular
     torque [N·m] components in the child-side joint frame, with torque
     referenced at the child-side joint anchor. The root body's entry is
@@ -119,7 +119,7 @@ class JointWrenchSensor(BaseJointWrenchSensor):
     """
 
     def _initialize_impl(self) -> None:
-        """PHYSICS_READY callback: builds the tensor binding and allocates buffers."""
+        """PHYSICS_READY callback: builds the view's wrench binding and allocates buffers."""
         super()._initialize_impl()
 
         physx_instance = self._backend_manager.get_physx_instance()

@@ -11,7 +11,7 @@
 Run via ``uv run --extra ovphysx --extra test python -m pytest`` without a Kit runtime.
 
 Detailed-contact tests cover filtered positions and friction, optional tracking modes,
-force history, selective reset, multi-body indexing, and insufficient contact capacity.
+force history, selective reset, multi-body indexing, and a small contact capacity setting.
 
 The ``disable_contact_processing`` PhysX/Kit setting is not available in the
 kitless OVPhysX flow; :func:`test_cube_contact_time` and
@@ -411,20 +411,18 @@ def test_first_transition_with_aged_clock(device):
 @pytest.mark.parametrize("missing_filter", [False, True])
 def test_cube_stack_contact_filtering(device, monkeypatch, missing_filter):
     """Checks contact sensor reporting for filtering stacked cube prims."""
-    from ovphysx.api import PhysX
-
     num_envs = 6
-    binding_patterns = []
-    create_contact_binding = PhysX.create_contact_binding
+    resolved_filters = []
+    resolve_filter_paths = ContactSensor._resolve_filter_paths
 
-    def record_binding_patterns(physx, sensor_patterns, filter_patterns=None, **kwargs):
-        if missing_filter and not binding_patterns:
-            filter_patterns = list(filter_patterns)
-            filter_patterns[3] += "/Missing"
-        binding_patterns.append((sensor_patterns, filter_patterns))
-        return create_contact_binding(physx, sensor_patterns, filter_patterns, **kwargs)
+    def record_filter_paths(sensor, sensor_paths, plan):
+        filter_paths = resolve_filter_paths(sensor, sensor_paths, plan)
+        if missing_filter and not resolved_filters:
+            filter_paths[3] = [filter_paths[3][0] + "/Missing"]
+        resolved_filters.append(filter_paths)
+        return filter_paths
 
-    monkeypatch.setattr(PhysX, "create_contact_binding", record_binding_patterns)
+    monkeypatch.setattr(ContactSensor, "_resolve_filter_paths", record_filter_paths)
     with _ovphysx_sim_context(device=device, dt=_SIM_DT, add_lighting=True) as sim:
         # Instance new scene for the current terrain and contact prim.
         # OVPhysX uses fnmatch globs (not regex), so ``Env_*`` rather than ``Env_.*``.
@@ -457,7 +455,8 @@ def test_cube_stack_contact_filtering(device, monkeypatch, missing_filter):
 
         # Play the simulation
         if missing_filter:
-            with pytest.raises(RuntimeError, match="omitted sensor bodies"):
+            # One sensor's filter names no prim: the contact query cannot pair it, so setup fails.
+            with pytest.raises(RuntimeError, match="filter paths"):
                 sim.reset()
             return
         sim.reset()
@@ -465,18 +464,18 @@ def test_cube_stack_contact_filtering(device, monkeypatch, missing_filter):
         contact_sensor: ContactSensor = scene["contact_sensor"]
         contact_sensor_2: ContactSensor = scene["contact_sensor_2"]
 
-        assert len(binding_patterns) == 2
-        if num_envs > 1:
-            for sensor_patterns, filter_patterns in binding_patterns:
-                assert len(sensor_patterns) == num_envs
-                assert len(filter_patterns) == num_envs
-                for env_id, (sensor_path, filter_path) in enumerate(zip(sensor_patterns, filter_patterns, strict=True)):
-                    assert f"/env_{env_id}/" in sensor_path
-                    assert f"/env_{env_id}/" in filter_path
+        assert len(resolved_filters) == 2
+        for current_sensor, filter_paths in zip((contact_sensor, contact_sensor_2), resolved_filters, strict=True):
+            sensor_paths = current_sensor._sensor_paths
+            assert len(sensor_paths) == num_envs
+            assert len(filter_paths) == num_envs
+            for env_id, (sensor_path, filters) in enumerate(zip(sensor_paths, filter_paths, strict=True)):
+                assert f"/env_{env_id}/" in sensor_path
+                assert f"/env_{env_id}/" in filters[0]
 
-        # Check that the filter binding was created for each sensor
-        assert contact_sensor.contact_view.filter_count == 1
-        assert contact_sensor_2.contact_view.filter_count == 1
+        # Check that one filter column was created for each sensor
+        assert contact_sensor._num_filter_shapes == 1
+        assert contact_sensor_2._num_filter_shapes == 1
 
         # Let the scene settle and accumulate contacts
         scene.reset()
@@ -546,8 +545,8 @@ def test_heterogeneous_clone_contact_report_order(device, filter_collisions):
         scene = InteractiveScene(cfg)
         sim.reset()
         sensor = scene["contact_sensor"]
-        assert sensor.contact_view.sensor_paths == [f"/World/envs/env_{i}/Object" for i in range(scene.num_envs)]
-        assert sensor.contact_view.filter_paths == [
+        assert sensor._sensor_paths == [f"/World/envs/env_{i}/Object" for i in range(scene.num_envs)]
+        assert sensor._filter_paths == [
             [f"/World/envs/env_{i}/Support", "/World/ground", "/World/envs/env_0/Object"] for i in range(scene.num_envs)
         ]
         for _ in range(240):
@@ -565,7 +564,7 @@ def test_heterogeneous_clone_contact_report_order(device, filter_collisions):
 def test_multi_body_per_sensor_indexing(device, detail_mode):
     """Ground-truth body-index check for a single sensor that resolves to two bodies.
 
-    OVPhysX :class:`ContactBinding` returns sensors in **pattern-major** order
+    The OVPhysX contact sensor keeps sensors in **pattern-major** order
     (``[env_0/body_0, env_1/body_0, …, env_0/body_1, env_1/body_1, …]``),
     whereas the inherited PhysX kernel formula assumes env-major
     (``[env_0/body_0, env_0/body_1, …, env_1/body_0, …]``).  Single-body
@@ -692,16 +691,16 @@ def _author_nested_chain(prim_path: str) -> None:
     ],
 )
 def test_nested_rigid_body_hierarchy(device, body_pattern, num_envs, body_names):
-    """Checks contact binding creation and body resolution on nested rigid-body hierarchies.
+    """Checks contact query creation and body resolution on nested rigid-body hierarchies.
 
     Regression test for the sensor-pattern construction: patterns were built from the
     first matched body's parent plus leaf names, which cannot address bodies nested
-    under other bodies, so the contact binding bound only the first-level links and
+    under other bodies, so the contact sensor selected only the first-level links and
     initialization failed on URDF-importer-style assets.
 
     The source chain is authored under ``env_0`` and replicated through the OVPhysX
     clone path so the test covers both nested body resolution and multi-environment
-    contact binding behavior. Mid-path wildcards must bind each leaf only once, even
+    contact sensor behavior. Mid-path wildcards must bind each leaf only once, even
     when several of its ancestors match.
     """
     with _ovphysx_sim_context(device=device, dt=_SIM_DT, add_lighting=False) as sim:
@@ -831,7 +830,7 @@ def test_lazy_sensor_reports_contact_loss(device):
     ids=["no-history-truncated", "history"],
 )
 def test_friction_reporting(device, grav_dir, history_length, max_count):
-    """Sliding contact reports complete forces independently of detail capacity and tracking options.
+    """Sliding contact reports complete forces and contact points independently of detail capacity and tracking options.
 
     A partial reset keeps the reset values of the reset environment until its next physics step (#4970).
     """
@@ -901,17 +900,14 @@ def test_friction_reporting(device, grav_dir, history_length, max_count):
                     if force is not None:
                         sensor_samples[name].append(force.torch.clone())
 
-        binding, data = sensor.contact_view, sensor.data
-        capacity = binding.max_contact_data_count
-        buffers = [wp.empty((capacity, width), dtype=wp.float32, device=device) for width in (1, 3, 3, 1)]
-        pair_shape = (binding.sensor_count, binding.filter_count)
-        counts, starts = [wp.empty(pair_shape, dtype=wp.uint32, device=device) for _ in range(2)]
-        binding.read_normal_contact_data(*buffers, counts, starts)
-        raw_positions = wp.to_torch(buffers[1])
-        for env, (start, count) in enumerate(zip(starts.numpy()[:, 0], counts.numpy()[:, 0])):
-            # Detailed positions may be truncated; aggregate forces must remain complete.
-            points = raw_positions[int(start) : int(start) + int(count)]
-            torch.testing.assert_close(data.contact_pos_w.torch[env, 0, 0], points.mean(0), equal_nan=True)
+        data = sensor.data
+        # Read the filtered contact points straight from the sensor's query: every point is
+        # averaged, whatever the configured contact capacity.
+        points_by_path = _read_filtered_contact_points(sim, sensor.contact_view)
+        assert len(points_by_path) == num_envs
+        for env, path in enumerate(sensor._sensor_paths):
+            points = torch.as_tensor(points_by_path[path], device=device)
+            torch.testing.assert_close(data.contact_pos_w.torch[env, 0, 0], points.mean(0))
 
         for current_sensor, sensor_samples in zip(sensors, samples, strict=True):
             current_data = current_sensor.data
@@ -1200,6 +1196,33 @@ def _check_prim_contact_state_times(
     # check current contact mode
     assert sensor.compute_first_contact(dt=dt).torch.item() == in_contact
     assert sensor.compute_first_air(dt=dt).torch.item() == in_air
+
+
+def _read_filtered_contact_points(sim: SimulationContext, query) -> dict[str, np.ndarray]:
+    """Read the filtered contact points of a one-filter contact query, keyed by sensor prim path.
+
+    Args:
+        sim: The active simulation context.
+        query: The ``CONTACT_SENSOR`` query of a contact sensor.
+
+    Returns:
+        The contact points [m] of each sensor that has any, as an array of shape (C, 3).
+    """
+    physx = sim.backend_manager.get_physx_instance()
+    dictionary = query.dictionary
+    result = physx.read(query, ["filteredContactPoint"]).wait()
+    points: dict[str, np.ndarray] = {}
+    try:
+        while (group := result.fetch_next().wait()) is not None:
+            paths = dictionary.get_path_strings(group.prim_list)[
+                group.prim_offset : group.prim_offset + group.prim_count
+            ]
+            for path, tensor in zip(paths, group.tensors, strict=True):
+                points[path] = np.array(tensor.numpy()).reshape(-1, 3)
+            del group
+    finally:
+        result.close()
+    return points
 
 
 def _perform_sim_step(sim: SimulationContext, scene: InteractiveScene, sim_dt: float) -> None:

@@ -3,7 +3,10 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Mock implementations of ovphysx TensorBinding objects for unit testing."""
+"""Mocks of :class:`~isaaclab_ov.sim.views.OvPhysxView` and its per-attribute handles for asset unit tests.
+
+These stand in for the view itself; the engine API behind the view is faked in :mod:`.fake_ovphysx`.
+"""
 
 from __future__ import annotations
 
@@ -13,9 +16,9 @@ import numpy as np
 
 
 class MockTensorBinding:
-    """Mock of ovphysx.TensorBinding that stores data in numpy arrays.
+    """Mock of the view's per-attribute handle (:class:`~isaaclab_ov.sim.views.ovphysx_view.AttributeBinding`).
 
-    Mimics the real TensorBinding API: ``read(tensor)`` fills the tensor from
+    Stores data in a numpy array and mimics the handle's API: ``read(tensor)`` fills the tensor from
     the internal buffer, ``write(tensor, indices, mask)`` copies into it.
     """
 
@@ -219,6 +222,11 @@ class MockOvPhysxView:
         """Write a full attribute tensor; ``indices``/``mask`` select which rows apply."""
         binding = self._bindings[self._resolve(name)]
         binding.write(self._as_binding_view(values, binding), indices=indices, mask=mask)
+
+    def set_attributes(self, items) -> None:
+        """Write several whole attribute tensors, in order."""
+        for name, values in items:
+            self.set_attribute(name, values)
 
     @staticmethod
     def _as_binding_view(array, binding):

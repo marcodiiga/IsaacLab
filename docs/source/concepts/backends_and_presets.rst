@@ -481,7 +481,7 @@ each engine's native low-level data API, but those APIs intentionally keep their
 own ownership and synchronization semantics. See the backend guides for
 :ref:`PhysX typed views <physx-native-access>`,
 :ref:`Newton model and state arrays <newton-native-access>`, and
-:ref:`OvPhysX tensor bindings <ovphysx-native-access>`.
+:ref:`OvPhysX queries and read/write sessions <ovphysx-native-access>`.
 
 Design principles
 ^^^^^^^^^^^^^^^^^

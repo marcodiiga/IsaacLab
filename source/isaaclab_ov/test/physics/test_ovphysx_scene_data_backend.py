@@ -576,6 +576,7 @@ def test_scene_data_binding_is_deferred_until_requested(manager):
     from contextlib import contextmanager
 
     from isaaclab_ov.physics.ovphysx_manager import OvPhysxSceneDataBackend
+    from isaaclab_ov.test.fixtures.views.fake_ovphysx import FakePhysX
     from ovphysx.types import SimObjectType
 
     calls = []
@@ -598,11 +599,10 @@ def test_scene_data_binding_is_deferred_until_requested(manager):
         finally:
             active = False
 
-    def bind(*, prim_paths):
-        assert prim_paths == expected_paths
-        return SimpleNamespace(count=2, prim_paths=prim_paths)
-
-    runtime = SimpleNamespace(create_tensor_binding=bind, read_sync=read)
+    runtime = FakePhysX()
+    runtime.add_rigid_body("/World/Body")
+    runtime.add_articulation("/World/Robot", ["Link"], [])
+    runtime.read_sync = read
     native = SimpleNamespace(physx=runtime, rigid_body_view=None)
     backend = OvPhysxSceneDataBackend(manager)
     backend._defer_setup(native, "cpu", ())
@@ -700,7 +700,7 @@ def test_geometry_publication_distinguishes_undeclared_and_empty_scenes(manager,
 
 
 @pytest.mark.parametrize("node_padding", [0, 1])
-def test_deformable_only_setup_publishes_declared_geometry_in_native_order(manager, node_padding):
+def test_deformable_only_setup_publishes_declared_geometry_in_native_order(manager, node_padding, monkeypatch):
     """Mixed native views fill declared geometry slices without a packing pass."""
     import isaaclab_ov.physics.ovphysx_manager as module
     import numpy as np
@@ -722,30 +722,32 @@ def test_deformable_only_setup_publishes_declared_geometry_in_native_order(manag
     reads = []
     bindings = []
 
-    class NativePhysX:
-        def create_tensor_binding(self, *, prim_paths, tensor_type):
+    class NativeView:
+        """Stands in for the deformable view: bodies come back in the engine's order, not the request's."""
+
+        def __init__(self, physx, *, prim_paths, tensor_types, simulation_nodal_position_type, **_):
+            (tensor_type,) = tensor_types
+            assert simulation_nodal_position_type == tensor_type
             bindings.append((prim_paths, tensor_type))
-            nodes = 4 + node_padding
+            self._paths = prim_paths
+            self._nodes = 4 + node_padding
+            self.prim_paths = [path + "/sim" for path in reversed(prim_paths)]
+            self.count = len(prim_paths)
 
-            def read(dst):
-                data = np.array(
-                    [np.arange(nodes * 3).reshape(nodes, 3) + values[path] for path in reversed(prim_paths)],
-                    dtype=np.float32,
-                )
-                wp.copy(dst, wp.array(data, dtype=wp.float32, device="cpu"))
-                reads.append((dst.ptr, dst.size * wp.types.type_size_in_bytes(dst.dtype)))
+        def binding_for(self, tensor_type):
+            return SimpleNamespace(shape=(self.count, self._nodes, 3))
 
-            return SimpleNamespace(
-                shape=(len(prim_paths), nodes, 3),
-                count=len(prim_paths),
-                dtype=SimpleNamespace(code=2, bits=32, lanes=1),
-                prim_paths=[path + "/sim" for path in reversed(prim_paths)],
-                read=read,
-                destroy=lambda: None,
+        def read_into(self, tensor_type, dst):
+            data = np.array(
+                [np.arange(self._nodes * 3).reshape(self._nodes, 3) + values[path] for path in reversed(self._paths)],
+                dtype=np.float32,
             )
+            wp.copy(dst, wp.array(data, dtype=wp.vec3f, device="cpu"))
+            reads.append((dst.ptr, dst.size * wp.types.type_size_in_bytes(dst.dtype)))
 
+    monkeypatch.setattr("isaaclab_ov.assets.deformable_object.views.OvPhysxDeformableBodyView", NativeView)
     backend = module.OvPhysxSceneDataBackend(manager)
-    native = SimpleNamespace(physx=NativePhysX(), rigid_body_view=SimpleNamespace(count=0))
+    native = SimpleNamespace(physx=object(), rigid_body_view=SimpleNamespace(count=0))
     if node_padding:
         with pytest.raises(RuntimeError, match="node counts"):
             backend.setup(native, "cpu", entries)

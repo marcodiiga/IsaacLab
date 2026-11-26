@@ -37,26 +37,55 @@ def split_flat_pose_to_pos_quat(
     dst_quat[env, sensor] = wp.transform_get_rotation(src[src_idx])
 
 
-# ---- Unpack contact buffer data kernel ----
+# ---- Contact read kernels (OVPhysX read columns -> sensor-ordered buffers) ----
 
 
-@wp.kernel
-def unpack_contact_buffer_data(
-    contact_positions: wp.array(dtype=wp.vec3f),
-    contact_counts: wp.array2d(dtype=wp.uint32),
-    contact_starts: wp.array2d(dtype=wp.uint32),
+@wp.kernel(enable_backward=False)
+def gather_contact_rows(
+    src: wp.array2d(dtype=wp.float32),
+    rows: wp.array(dtype=wp.int32),
+    dst: wp.array2d(dtype=wp.float32),
+):
+    """Copy the column row of each sensor slot into the sensor-ordered buffer.
+
+    Launch with dim=(num_slots, width).
+
+    Args:
+        src: Column read from OVPhysX, in the engine's row order. Shape is (R, width).
+        rows: Column row of each sensor slot, or -1 when the column has no row for it. Shape is (S,).
+        dst: Sensor-ordered buffer; a slot without a row reads zero. Shape is (S, width).
+    """
+    slot, lane = wp.tid()
+    row = rows[slot]
+    if row >= 0:
+        dst[slot, lane] = src[row, lane]
+    else:
+        dst[slot, lane] = 0.0
+
+
+@wp.kernel(enable_backward=False)
+def average_filtered_contact_points(
+    contact_points: wp.array(dtype=wp.vec3f),
+    point_starts: wp.array(dtype=wp.int32),
+    contact_counts: wp.array2d(dtype=wp.int32),
+    count_rows: wp.array(dtype=wp.int32),
     mask: wp.array(dtype=wp.bool),
     num_envs: wp.int32,
     contact_pos_w: wp.array3d(dtype=wp.vec3f),
 ):
-    """Average contact positions for each (env, body, filter) group.
+    """Average the filtered contact points of each (env, body, filter) group.
 
-    Each thread handles one group in pattern-major input order.
+    Each sensor's points are one run in ``contact_points``, ordered by filter column; the
+    per-filter counts split that run. Sensor slots are pattern-major: ``slot = body * num_envs + env``.
+
+    Launch with dim=(num_envs, num_bodies, num_filters).
 
     Args:
-        contact_positions: Flat contact positions [m] in the world frame. Shape is (C,) vec3f.
-        contact_counts: Contact-point counts per (body*env, filter). Shape is (B*N, M).
-        contact_starts: Contact-point start indices per (body*env, filter). Shape is (B*N, M).
+        contact_points: Contact positions [m] in the world frame. Shape is (C,) vec3f.
+        point_starts: First point of each sensor slot's run, or -1 when the slot has no points. Shape is (B*N,).
+        contact_counts: Contact-point counts per (count row, filter), in the engine's row order.
+            Shape is (R, M).
+        count_rows: Row of ``contact_counts`` for each sensor slot, or -1. Shape is (B*N,).
         mask: Boolean mask for which environments to update. Shape is (N,).
         num_envs: Number of environments.
         contact_pos_w: Mean contact positions [m], or NaN without contacts. Shape is (N, B, M) vec3f.
@@ -66,17 +95,19 @@ def unpack_contact_buffer_data(
         if not mask[env]:
             return
 
-    flat_idx = sensor * num_envs + env
-    # OVPhysX can report full counts even when the flat buffers were truncated.
-    count = wp.int32(contact_counts[flat_idx, contact])
-    start = wp.int32(contact_starts[flat_idx, contact])
-    count = wp.min(count, wp.max(0, contact_positions.shape[0] - start))
+    slot = sensor * num_envs + env
     position = wp.vec3f(wp.nan)
-    if count > 0:
-        position = wp.vec3f(0.0)
-        for c in range(count):
-            position = position + contact_positions[start + c]
-        position = position / wp.float32(count)
+    start = point_starts[slot]
+    row = count_rows[slot]
+    if start >= 0 and row >= 0:
+        for f in range(contact):
+            start += contact_counts[row, f]
+        count = contact_counts[row, contact]
+        if count > 0:
+            position = wp.vec3f(0.0)
+            for c in range(count):
+                position = position + contact_points[start + c]
+            position = position / wp.float32(count)
     contact_pos_w[env, sensor, contact] = position
 
 
@@ -244,8 +275,8 @@ def update_net_forces_ovphysx_kernel(
 
     Launch with dim=(num_envs, num_sensors).
 
-    The OVPhysX :class:`ContactBinding` returns sensors in **pattern-major**
-    order: the flat buffer index for ``(env, sensor)`` is
+    The flat buffers hold sensors in **pattern-major** order (one block of
+    environments per body): the flat buffer index for ``(env, sensor)`` is
     ``sensor * num_envs + env``, not the PhysX env-major
     ``env * num_sensors + sensor``.  We pass ``num_envs`` so the kernel can
     compute the right index.

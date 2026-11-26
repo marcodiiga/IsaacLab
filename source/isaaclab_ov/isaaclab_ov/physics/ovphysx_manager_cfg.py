@@ -75,6 +75,17 @@ class OvPhysxCfg(PhysicsCfg):
     purged between boots.
     """
 
+    use_cuda_graph: bool = True
+    """Whether to replay repeating simulation reads and writes from recorded CUDA graphs. Defaults to True.
+
+    On a GPU simulation, a state tensor that is read into the same buffer at every step, and a command
+    or reset tensor that is written from the same buffer, is recorded once as a CUDA graph and
+    replayed with one launch. This removes most of the per-call cost of exchanging data with OVPhysX.
+    Recording needs an NVIDIA driver for CUDA 12.5 or newer; where it is refused, and on a CPU
+    simulation, data is exchanged through OVPhysX read and write sessions. Set to ``False`` to always
+    use sessions.
+    """
+
     disable_compiled_stage_cache: bool = field(default=False, kw_only=True)
     """Bypass the OvPhysX compiled-stage cache when attaching the stage.
 

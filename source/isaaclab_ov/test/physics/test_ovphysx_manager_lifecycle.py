@@ -423,7 +423,6 @@ def _device_sequence_script(devices: tuple[str, ...]) -> str:
     return f"DEVICES = {devices!r}\n" + textwrap.dedent(
         """
         import torch
-        from ovphysx.dlpack import DLDeviceType
 
         import isaaclab.sim as sim_utils
         from isaaclab.assets import RigidObjectCfg
@@ -450,9 +449,8 @@ def _device_sequence_script(devices: tuple[str, ...]) -> str:
                 sim.reset()
 
                 # A CPU scene after a CUDA scene must not inherit its DirectGPU state bindings.
-                native_device = cube.root_view.binding_for(TT.RIGID_BODY_POSE).native_device
-                expected_type = DLDeviceType.kDLCUDA if device.startswith("cuda") else DLDeviceType.kDLCPU
-                assert native_device.device_type.value == expected_type, (device, str(native_device))
+                native_device = cube.root_view.binding_for(TT.RIGID_BODY_POSE).device
+                assert native_device.startswith("cuda") == device.startswith("cuda"), (device, native_device)
 
                 root_pose = cube.data.root_link_pose_w.torch.clone()
                 assert root_pose.device == torch.device(device)

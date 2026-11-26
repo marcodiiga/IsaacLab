@@ -1021,8 +1021,9 @@ class RigidObjectCollection(BaseRigidObjectCollection):
 
         For each body in :attr:`cfg.rigid_objects`, validates the prim tree,
         converts the IsaacLab prim path to an fnmatch glob, and eagerly creates
-        a single fused :class:`TensorBinding` per tensor type using the new
-        ``prim_paths=[...]`` API introduced in ovphysx 0.4.3.
+        one fused binding per tensor type through an
+        :class:`~isaaclab_ov.sim.views.OvPhysxView` constructed with
+        ``prim_paths=[...]``.
 
         Then creates the :class:`RigidObjectCollectionData` container and primes
         the asset-side buffers.
@@ -1044,8 +1045,8 @@ class RigidObjectCollection(BaseRigidObjectCollection):
             # Resolve the rigid body root expression.
             root_matches = sim_utils.resolve_matching_prims_from_source(obj_cfg.prim_path, **resolve_kwargs)
             _, root_prim_path_expr = root_matches[0]
-            # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder; ovphysx
-            # ``create_tensor_binding`` expects fnmatch globs.
+            # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder;
+            # :class:`OvPhysxView` expects fnmatch globs.
             pattern = re.sub(r"\{ENV_REGEX_NS\}", "*", root_prim_path_expr)
             pattern = sim_utils.path_expr_to_glob(pattern)
             self._prim_paths.append(pattern)
@@ -1053,9 +1054,9 @@ class RigidObjectCollection(BaseRigidObjectCollection):
 
         self._num_bodies = len(self._prim_paths)
 
-        # ovphysx 0.4.3+ accepts ``prim_paths=[g0, ..., g_{B-1}]`` and returns a single
-        # binding spanning N*B prims with shape ``(N*B, D)`` in body-major order
-        # ``(body0_env0, body0_env1, ..., body1_env0, ...)``. Bindings are stored under
+        # ``OvPhysxView`` accepts ``prim_paths=[g0, ..., g_{B-1}]`` and orders the matched prims
+        # by glob, then numerically along the path, so one binding spans N*B prims with shape
+        # ``(N*B, D)`` in body-major order ``(body0_env0, body0_env1, ..., body1_env0, ...)``. Bindings are stored under
         # the ``LINK_*``/``BODY_*`` data-class keys so the same key works with the
         # articulation-mode mock used by iface tests.
         # The view creates each fused binding from the underlying RIGID_BODY_* type but stores
@@ -1179,7 +1180,7 @@ class RigidObjectCollection(BaseRigidObjectCollection):
     """
 
     def _get_binding(self, tensor_type: int):
-        """Return the cached fused :class:`TensorBinding` for *tensor_type*.
+        """Return the view's cached fused binding for *tensor_type*.
 
         All bindings are eagerly created in :meth:`_initialize_impl` and stored
         under the ``TT.LINK_*`` / ``TT.BODY_*`` keys that
@@ -1190,7 +1191,7 @@ class RigidObjectCollection(BaseRigidObjectCollection):
                 buffer to bind (e.g. :attr:`~isaaclab_ov.tensor_types.LINK_POSE`).
 
         Returns:
-            The cached :class:`TensorBinding`, or ``None`` if not found.
+            The view's cached binding, or ``None`` if not found.
         """
         return self._root_view.try_binding_for(tensor_type)
 

@@ -135,8 +135,8 @@ def test_reinitialization_closes_previous_root_view(monkeypatch):
 
 
 # Note: an earlier test ``test_view_errors_when_newton_model_not_required`` was
-# removed when ``OvPhysxFrameView`` was reworked to read poses from a direct
-# OVPhysX ``RIGID_BODY_POSE`` tensor binding instead of the SDP's Newton state.
+# removed when ``OvPhysxFrameView`` was reworked to read poses from the
+# ``RIGID_BODY_POSE`` binding of an ``OvPhysxView`` instead of the SDP's Newton state.
 # The view no longer depends on the ``NEWTON_MODEL`` scene-data requirement.
 
 
@@ -202,7 +202,7 @@ def view_factory():
     """OVPhysX factory: CameraMount child Xform at CHILD_OFFSET under each Cube body.
 
     Test scaffolding note: ``OvPhysxFrameView`` reads body poses from a live
-    OVPhysX ``RIGID_BODY_POSE`` tensor binding each frame. The shared contract
+    ``RIGID_BODY_POSE`` binding of an ``OvPhysxView`` each frame. The shared contract
     tests inject synthetic parent poses via ``set_parent_pos`` and expect the
     very next ``get_world_poses`` call to reflect them -- without stepping the
     sim. To make that work, the fixture detaches the binding after one

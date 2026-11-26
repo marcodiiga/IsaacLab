@@ -61,22 +61,22 @@ class ArticulationData(BaseArticulationData):
     .. note::
         **Pull-to-refresh model.** OVPhysX state properties are *not* automatically updated each
         simulation step. Without ordering or joint-direction correction, first access per timestamp
-        refreshes the public buffer directly from the OVPhysX ``TensorBinding`` and caches it until
+        refreshes the public buffer directly through the :class:`OvPhysxView` and caches it until
         the next step. Otherwise, the getter normalizes a backend-order staging buffer into an owned
         public-order shadow. Newton's solver-owned backend-order buffers
         are refreshed automatically by the simulation, and its nonidentity public-order shadows are
         published automatically once per simulation step.
 
     .. note::
-        **CPU-only bindings.** OVPhysX exposes a subset of bindings (``BODY_MASS``, ``BODY_COM_POSE``,
-        ``BODY_INERTIA``, and most ``DOF_*`` property bindings) on CPU only. These are routed through
+        **CPU-only tensors.** OVPhysX keeps a subset of tensors (``BODY_MASS``, ``BODY_COM_POSE``,
+        ``BODY_INERTIA``, and most ``DOF_*`` property tensors) on CPU only. These are routed through
         pinned-host staging buffers via :meth:`_binding_read` so that GPU-resident consumers see the
         data without per-step host allocations.
 
     .. note::
         **Recorded read commands.** OVPhysX reads into stable, pre-allocated destination buffers.
         Outside CUDA graph capture, repeated Warp kernels that derive or reorder public data from
-        those buffers reuse recorded launch commands. Direct ``TensorBinding`` reads continue to use
+        those buffers reuse recorded launch commands. Direct binding reads continue to use
         :class:`OvPhysxView`'s object-identity cache. Recorded commands are discarded whenever ordering
         buffers may be replaced.
     """
@@ -1823,7 +1823,7 @@ class ArticulationData(BaseArticulationData):
         # These are keyed by tensor_type in self._cpu_staging_buffers; _binding_read
         # selects the right one at read time.  The sizes must match the binding shapes
         # (flat float32).  On a GPU sim the buffers are pinned-host (page-locked) so
-        # the wheel can dispatch async copies; on a CPU sim the staging copy is
+        # host-device copies can run asynchronously; on a CPU sim the staging copy is
         # functionally redundant but the buffer must still exist for the write
         # helpers, so we allocate unpinned and pay only the intra-CPU memcpy.
         pinned = device != "cpu"
@@ -1996,8 +1996,8 @@ class ArticulationData(BaseArticulationData):
 
         GPU-resident state bindings (pose, velocity, …) fill *dst* directly through
         :meth:`~isaaclab_ov.sim.views.OvPhysxView.read_into`, which reinterprets a
-        structured *dst* and reuses that reinterpret across calls so the wheel's read cache
-        stays warm.  CPU-only property bindings (mass, COM, limits, stiffness, …) are read
+        structured *dst* as the tensor's scalar type and keeps that reinterpretation for
+        later calls with the same buffer.  CPU-only property bindings (mass, COM, limits, stiffness, …) are read
         into a pinned-host staging buffer first (the view does not stage across devices),
         then :func:`wp.copy` moves the data to the simulation device.
 
@@ -2041,7 +2041,7 @@ class ArticulationData(BaseArticulationData):
 
         Args:
             tensor_type: TensorType key identifying the binding.
-            binding: OVPhysX TensorBinding whose ``write`` method is called.
+            binding: The view's binding for *tensor_type*, whose ``write`` method is called.
             src: Source :class:`wp.array` on the simulation device.
             indices: Optional environment indices for partial writes.
             mask: Optional boolean mask for partial writes.
@@ -2170,8 +2170,9 @@ class ArticulationData(BaseArticulationData):
 
         # Fixed tendon properties.  PhysX exposes tendons on the simulation
         # device (no ``device="cpu"`` clone in its ``set_fixed_tendon_properties``
-        # call); the OVPhysX wheel mirrors that, so we read directly into the
-        # sim-device buffer rather than via a numpy round-trip.
+        # call); OVPhysX serves tendon attributes on the simulation device too,
+        # so we read directly into the sim-device buffer rather than via a numpy
+        # round-trip.
         T_fix = self._num_fixed_tendons
         if T_fix > 0:
             for tt, buf in [
@@ -2329,7 +2330,7 @@ class ArticulationData(BaseArticulationData):
             tensor_type: TensorType key.
 
         Returns:
-            The TensorBinding, or ``None`` if not available for these prims.
+            The view's binding, or ``None`` if not available for these prims.
         """
         return self._view.try_binding_for(tensor_type)
 

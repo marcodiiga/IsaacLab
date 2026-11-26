@@ -195,7 +195,7 @@ class Imu(BaseImu):
         self._root_view.read_into(TT.RIGID_BODY_POSE, self._transforms)
         self._root_view.read_into(TT.RIGID_BODY_VELOCITY, self._velocities)
         self._root_view.read_into(TT.RIGID_BODY_ACCELERATION, self._accelerations)
-        # RIGID_BODY_COM_POSE is a CPU tensor type in the OVPhysX wheel.
+        # OVPhysX keeps RIGID_BODY_COM_POSE on the CPU.
         # For GPU simulations, stage on a pinned CPU buffer then copy into the kernel buffer.
         self._root_view.read_into(TT.RIGID_BODY_COM_POSE, self._coms_read_view)
         if self._coms_read_view is not self._coms_gpu_view:
@@ -236,7 +236,7 @@ class Imu(BaseImu):
         self._velocities = wp.zeros(self._num_bodies, dtype=wp.spatial_vectorf, device=self._device)
         self._coms_buffer = wp.zeros(self._num_bodies, dtype=wp.transformf, device=self._device)
 
-        # RIGID_BODY_COM_POSE is CPU-only in the OVPhysX wheel. ``read_into`` requires the
+        # OVPhysX keeps RIGID_BODY_COM_POSE on the CPU only. ``read_into`` requires the
         # destination on the binding's native device (cpu), so on a GPU sim we read into a pinned
         # CPU buffer and copy into the GPU kernel buffer; on a CPU sim the two alias and the copy
         # is skipped. ``_coms_gpu_view`` stays a flat float32 view so the copy dtype matches.

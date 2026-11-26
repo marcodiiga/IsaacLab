@@ -42,9 +42,9 @@ class RigidObject(BaseRigidObject):
     For an asset to be considered a rigid object, the root prim of the asset must have the `USD RigidBodyAPI`_
     applied to it. This API is used to define the simulation properties of the rigid body. On playing the
     simulation, the physics engine will automatically register the rigid body and create a corresponding
-    rigid body handle. State is read and written through ovphysx ``TensorBinding`` objects acquired from
-    the :class:`~isaaclab_ov.physics.OvPhysxManager`. Only free (non-articulated) rigid bodies are
-    supported; prims under an ``ArticulationRootAPI`` should use
+    rigid body handle. State is read and written through an :class:`~isaaclab_ov.sim.views.OvPhysxView`
+    over the OVPhysX instance of the :class:`~isaaclab_ov.physics.OvPhysxManager`. Only free
+    (non-articulated) rigid bodies are supported; prims under an ``ArticulationRootAPI`` should use
     :class:`~isaaclab_ov.assets.articulation.Articulation` instead.
 
     .. _`USD RigidBodyAPI`: https://openusd.org/dev/api/class_usd_physics_rigid_body_a_p_i.html
@@ -63,8 +63,8 @@ class RigidObject(BaseRigidObject):
             cfg: A configuration instance.
         """
         super().__init__(cfg)
-        # The binding manager is created in ``_initialize_impl``; it owns all
-        # TensorBinding creation, caching, and the CPU/GPU device policy.
+        # The view is created in ``_initialize_impl``; it owns the per-attribute
+        # bindings, their caching, and the CPU/GPU device policy.
         self._root_view: OvPhysxView | None = None
 
     """
@@ -97,7 +97,7 @@ class RigidObject(BaseRigidObject):
         """Root view for the asset.
 
         On OVPhysX this is an :class:`~isaaclab_ov.sim.views.OvPhysxView`: a
-        string-keyed binding manager over the per-tensor-type ``TensorBinding`` handles,
+        string-keyed view that reads and writes packed tensors through OVPhysX queries,
         rather than the single opaque view object used by the PhysX and Newton backends.
         Address attributes by their lowercased ``TensorType`` name (e.g.
         ``root_view.get_attribute("rigid_body_pose")``) or by the
@@ -923,7 +923,7 @@ class RigidObject(BaseRigidObject):
         # Derive the device from PhysicsManager (which mirrors SimulationContext.cfg.device).
         # The ovphysx PhysX object does not expose a .device property; reading it would
         # raise AttributeError (masked by hasattr) and fall back to "cuda:0" even when the
-        # simulation is running on CPU, causing a device mismatch in binding.read().
+        # simulation is running on CPU, causing a device mismatch in the view's reads.
         self._device = self._backend_manager.get_device()
 
         # Resolve the rigid body root expression.
@@ -933,14 +933,14 @@ class RigidObject(BaseRigidObject):
         resolve_kwargs = {"predicate": has_rigid_body_api, "expected_num_matches": 1}
         _, root_prim_path_expr = resolve_matching_prims_from_source(self.cfg.prim_path, **resolve_kwargs)[0]
 
-        # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder; ovphysx
-        # ``create_tensor_binding`` expects fnmatch globs.
+        # IsaacLab paths may use ``.*`` regex or ``{ENV_REGEX_NS}`` placeholder;
+        # :class:`OvPhysxView` expects fnmatch globs.
         pattern = re.sub(r"\{ENV_REGEX_NS\}", "*", root_prim_path_expr)
         pattern = path_expr_to_glob(pattern)
         self._binding_pattern = pattern
 
         # Eagerly create every binding the data container reads at init, so failures
-        # surface here with a helpful message rather than as a raw wheel exception
+        # surface here with a helpful message rather than as a view exception
         # (or a KeyError) at first writer call.
         paths = _expand_env_pattern(pattern, self._backend_manager._sim.get_clone_plan())
         self._root_view = OvPhysxView(self._ovphysx, prim_paths=paths, device=self._device)
@@ -970,14 +970,12 @@ class RigidObject(BaseRigidObject):
         self._num_bodies = 1
         try:
             body_names_value = root_pose.body_names
-            # body_names may be an empty list for non-articulation bindings; fall back to
-            # the documented single-body default in that case.
+            # A rigid-body binding reports the leaf name of the first matched prim; fall back
+            # to the documented single-body default if it reports none.
             self._body_names = list(body_names_value) if body_names_value else ["base_link"]
         except (AttributeError, TypeError):
-            # ovphysx TensorBinding raises TypeError (not AttributeError) when body_names
-            # is queried on a non-articulation tensor type such as RIGID_BODY_POSE:
-            # "Articulation metadata … is not available for tensor type 'RIGID_BODY_POSE'."
-            # For a single-body rigid object the default ["base_link"] is always correct.
+            # A binding without body-name metadata falls back to the default; for a
+            # single-body rigid object ["base_link"] is always correct.
             self._body_names = ["base_link"]
 
         # container for data access
@@ -1027,9 +1025,10 @@ class RigidObject(BaseRigidObject):
         # set information about rigid body into data
         self._data.body_names = self._body_names
 
-        # Pre-allocated pinned CPU buffers for OVPhysX TensorBinding writes. The wheel
-        # requires CPU arrays for "model" property updates (mass / coms / inertia); pinned
-        # host memory enables DMA fast path and avoids per-call ``wp.clone`` allocation.
+        # Pre-allocated pinned CPU buffers for OVPhysX property writes. OVPhysX keeps mass,
+        # center of mass and inertia on the CPU even in a GPU simulation, and the view does not
+        # stage between devices; pinned host memory enables the DMA fast path and avoids
+        # per-call ``wp.clone`` allocation.
         self._cpu_env_ids_all = wp.zeros(N, dtype=wp.int32, device="cpu", pinned=True)
         wp.copy(self._cpu_env_ids_all, self._ALL_INDICES)
         wp.synchronize_stream(self._device)
@@ -1154,20 +1153,18 @@ class RigidObject(BaseRigidObject):
         return self._cpu_env_ids_views[count]
 
     def _get_binding(self, tensor_type: int):
-        """Return a cached TensorBinding, creating it on first access.
+        """Return the view's cached binding, creating it on first access.
 
-        Bindings are lightweight handles (a pointer + shape metadata into PhysX's
-        shared GPU buffer). Creating one does NOT allocate new GPU memory -- the
-        underlying simulation buffers are allocated once by PhysX regardless of how
-        many bindings point into them. Still, we defer creation so that tensor types
-        the user never queries are never looked up.
+        A binding holds the row map and shape of one packed tensor; the view's OVPhysX
+        queries are shared by every binding of the same object type. Creation is
+        deferred so that tensor types the user never queries are never looked up.
 
         Args:
             tensor_type: The TensorType constant identifying which simulation buffer
                 to bind (e.g. :attr:`~isaaclab_ov.tensor_types.RIGID_BODY_POSE`).
 
         Returns:
-            The cached TensorBinding for ``tensor_type``.
+            The view's binding for ``tensor_type``, or ``None`` if it does not apply to these prims.
         """
         return self._root_view.try_binding_for(tensor_type)
 

@@ -920,7 +920,7 @@ class RigidObjectData(BaseRigidObjectData):
         self._cpu_staging_buffers: dict[int, wp.array] = {}
 
         # -- Body properties (semi-static; read once from CPU-only bindings).
-        # The wheel exposes ``RIGID_BODY_MASS`` as ``(N,)`` and ``RIGID_BODY_INERTIA`` as ``(N, 9)``;
+        # The view exposes ``RIGID_BODY_MASS`` as ``(N,)`` and ``RIGID_BODY_INERTIA`` as ``(N, 9)``;
         # the ``BaseRigidObjectData`` contract is ``(N, 1)`` and ``(N, 1, 9)`` respectively, so we
         # read into a flat buffer and reshape (zero-copy) after the read.
         mass_binding = self._view.binding_for(TT.RIGID_BODY_MASS)
@@ -1005,11 +1005,11 @@ class RigidObjectData(BaseRigidObjectData):
         return self._view.try_binding_for(tensor_type)
 
     def _read_binding_into(self, tensor_type: int, dst: wp.array) -> None:
-        """Read the OVPhysX TensorBinding for *tensor_type* into *dst*.
+        """Read the view's binding for *tensor_type* into *dst*.
 
         Routes through :meth:`~isaaclab_ov.sim.views.OvPhysxView.read_into`, which
-        reinterprets a structured *dst* off the binding shape and reuses that reinterpret
-        across calls (keeping the wheel's read cache warm). CPU-only bindings on a non-CPU
+        reinterprets a structured *dst* off the binding shape and keeps that
+        reinterpretation for later calls with the same buffer. CPU-only bindings on a non-CPU
         sim are read into a pinned-host staging buffer first (the view does not stage across
         devices), then copied to *dst* on the simulation device.
         """

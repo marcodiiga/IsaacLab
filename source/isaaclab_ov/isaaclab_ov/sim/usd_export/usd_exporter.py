@@ -26,7 +26,7 @@ COLLIDER_TENSORS = {
     "contact_offset": TT.RIGID_BODY_CONTACT_OFFSET,
     "rest_offset": TT.RIGID_BODY_REST_OFFSET,
 }
-"""Collider value -> OVPhysX binding."""
+"""Collider value -> OVPhysX tensor type."""
 
 LEGACY_JOINT_ATTRIBUTES = {
     "joint_armature": ("physxJoint:armature", "newton:armature"),

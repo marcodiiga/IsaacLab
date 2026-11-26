@@ -246,11 +246,12 @@ Playback uses the same ``physics=ovphysx`` selector as training.
 Heterogeneous cloning
 ---------------------
 
-OvPhysX 0.6.3 is required for heterogeneous runtime cloning. Tensor bindings use
-numeric environment order so indexed resets, actions and observations address
+OvPhysX 0.6.3 is required for heterogeneous runtime cloning. Isaac Lab's OvPhysX views
+order instances numerically by environment so indexed resets, actions and observations address
 the correct variant. Variants may differ in geometry but must preserve body,
-joint and tendon layout. Isaac Lab checks prototype rotation axes and tendon layouts;
-OVPhysX checks body and joint metadata when binding articulations.
+joint and tendon layout. Isaac Lab checks prototype rotation axes and tendon layouts,
+and an articulation view checks the link count, degree-of-freedom count, base type and
+joint types that OVPhysX reports for the articulations it matches.
 
 The clone context compiles the plan's prototypes and world assignments once.
 The physics manager attaches one exported stage, replays the native copies, and
@@ -322,19 +323,21 @@ Lab's caches and validation, so follow the ownership and synchronization rules b
 Mental model
 ~~~~~~~~~~~~
 
-OvPhysX exposes generic ``TensorBinding`` objects. A binding combines a prim
-selection with one installed ``TensorType``; it is not an asset-specific native
-storage object. Callers explicitly pull values into their own buffer with
-``read()`` and push a buffer back with ``write()``. Isaac Lab optionally wraps
-these bindings in :class:`~isaaclab_ov.sim.views.OvPhysxView` for a
-string-keyed, guarded convenience surface.
+OvPhysX exchanges simulation data through queries and read/write sessions.
+``PhysX.query`` selects the objects of one ``SimObjectType``; ``PhysX.read`` and
+``PhysX.write`` open a session over a query that hands out one column per
+attribute, with rows in the engine's order. A rigid-body pose, for example, is a
+``position`` column plus an ``orientation`` column. Isaac Lab optionally wraps
+this in :class:`~isaaclab_ov.sim.views.OvPhysxView`, which keeps the queries,
+maps the engine's rows to Isaac Lab's instance order, and exposes packed,
+string-keyed tensors such as ``rigid_body_pose`` behind guarded reads and writes.
 
 Lifecycle prerequisite
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Create bindings only after the OvPhysX simulation has initialized and reset,
+Create queries and views only after the OvPhysX simulation has initialized and reset,
 when its native runtime is live. A stage reload, a reset path that rebuilds the
-stage or runtime, and manager teardown invalidate all existing bindings and
+stage or runtime, and manager teardown invalidate all existing queries and
 views. Reacquire them afterwards.
 
 Get the active OvPhysX handle from the manager after the lifecycle prerequisite:
@@ -348,7 +351,7 @@ Get the active OvPhysX handle from the manager after the lifecycle prerequisite:
 A non-``None`` handle proves only that the manager constructed an OvPhysX instance; it is not a
 readiness predicate for the current simulation context. Manager teardown releases the instance
 and clears this handle. Initialize and reset the current context before access, and always
-reacquire the handle before creating new bindings or views.
+reacquire the handle before creating new queries or views.
 
 Reuse Isaac Lab-owned access
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -364,39 +367,51 @@ selection matches:
 Create raw access
 ~~~~~~~~~~~~~~~~~
 
-Create a raw binding when the desired selection is not already owned by an
-Isaac Lab asset. The following representative pose binding is float32 and
-uses the simulation device; it is not a generic allocator for every tensor
-type:
+Open a raw query when the desired selection or attribute is not already owned by
+an Isaac Lab asset. The following example reads the poses of the matched rigid
+bodies and zeroes their linear velocities. Column arrays are valid only inside
+their session, so copy the values you keep:
 
 .. code-block:: python
 
    import warp as wp
-   from ovphysx.types import TensorType
+   from ovphysx.types import SimObjectType
 
-   binding = physx.create_tensor_binding(
-       pattern="/World/envs/env_*/Object",
-       tensor_type=TensorType.RIGID_BODY_POSE,
-   )
-   try:
-       poses = wp.empty(
-           tuple(binding.shape),
-           dtype=wp.float32,
-           device=sim.backend_manager.get_device(),
-       )
-       binding.read(poses)
-       binding.write(poses)
-   finally:
-       binding.destroy()
+   from isaaclab_ov.sim.views import OvPhysxView
 
-Before allocating a buffer, inspect ``binding.shape``, ``binding.dtype``, the
-binding's count, and its path metadata. Match the binding shape and DLPack scalar
-metadata exactly, and respect the binding's native device and access mode.
-``RIGID_BODY_POSE`` has the float32 layout used above, but another tensor type
-can have a different scalar dtype, shape, native device, or write permission.
+   OvPhysxView.flush(physx)  # finish the writes made through Isaac Lab views
+   with physx.query(SimObjectType.RIGID_BODY, pattern="/World/envs/env_*/Object").wait() as query:
+       with physx.read(query, ["position", "orientation"]).wait() as result:
+           while (group := result.fetch_next().wait()) is not None:
+               for tensor in group.tensors:
+                   print(tensor.shape, tensor.dtype, tensor.device)
+       with physx.write(query, ["linearVelocity"]).wait() as session:
+           while (group := session.fetch_next().wait()) is not None:
+               if not group.tensors:
+                   continue
+               device = group.tensors[0].device
+               for tensor in group.tensors:
+                   tensor.zero_()  # fill in place, on the device the column lives on
+               if device.is_cuda:
+                   with wp.ScopedDevice(device):
+                       stream = wp.get_stream(device)
+                       session.commit(group, cuda_stream=int(stream.cuda_stream or 1)).wait()
+               else:
+                   session.commit(group).wait()
+   physx.wait_all()  # collect the releases submitted by the with blocks
+   OvPhysxView.invalidate(physx)  # Isaac Lab views read again after this write
+
+Inspect each column's ``shape``, ``dtype`` and ``device`` instead of assuming
+them: one session can return CPU and GPU columns, and another attribute can have
+a different scalar type, layout, or write permission. Rows follow the engine's
+order, not Isaac Lab's environment order; resolve a group's ``prim_list``,
+``prim_offset`` and ``prim_count`` through ``query.dictionary`` before matching
+rows to environments. On a rotational joint axis, OvPhysX reports joint
+positions, velocities, targets and limits in degrees, while Isaac Lab tensors use
+radians.
 
 For a new selection, construct :class:`~isaaclab_ov.sim.views.OvPhysxView`
-with the native runtime and a Tensor API pattern:
+with the native runtime and an fnmatch glob pattern:
 
 .. code-block:: python
 
@@ -415,37 +430,62 @@ with the native runtime and a Tensor API pattern:
    finally:
        view.close()
 
-``try_binding_for`` attempts to create a binding for this selection and returns
-``None`` when a valid type is unavailable. ``binding_for`` returns a raw binding
-and bypasses the view's device, dtype, shape, and read-only guards.
+``try_binding_for`` creates the view's handle for an attribute and returns
+``None`` when the attribute does not apply to the selected prims. ``binding_for``
+returns the same handle, with ``shape``, ``count``, ``device``, ``read`` and
+``write``, for callers that manage their own buffers.
 
 Read/write semantics
 ~~~~~~~~~~~~~~~~~~~~
 
-Raw ``binding.read(buffer)`` calls pull values into caller-owned buffers, while
-``binding.write(buffer)`` calls push values to the simulation. Editing a local
-buffer alone does not change the simulation. The guarded
+A view handle's ``read(buffer)`` fills a caller-owned buffer, while
+``write(buffer)`` applies one to the simulation, optionally only to the instances
+that ``indices`` or ``mask`` select. Editing a local buffer alone does not change
+the simulation. The guarded
 :meth:`~isaaclab_ov.sim.views.OvPhysxView.get_attribute`,
 :meth:`~isaaclab_ov.sim.views.OvPhysxView.read_into`, and
 :meth:`~isaaclab_ov.sim.views.OvPhysxView.set_attribute` paths provide the
-same pull/push boundary while validating the binding's shape, scalar dtype,
-native device, and writable access.
+same pull/push boundary while validating the buffer's size, scalar type,
+device, and the attribute's write permission.
+
+Between two changes of the simulated state, the reads that a view makes on one
+object type share one read session, and its writes share one write session. The
+physics manager calls :meth:`~isaaclab_ov.sim.views.OvPhysxView.flush` before
+each step, which finishes the open writes, and
+:meth:`~isaaclab_ov.sim.views.OvPhysxView.invalidate` after it, so the next read
+returns the new state. A write on a GPU scene is
+committed on the current Warp stream, and a failed commit raises at the latest
+in the next ``flush``. A write that OvPhysX refuses for single rows, such as a
+velocity on a kinematic body in a CPU scene or a joint limit on an axis authored
+without one, raises one :class:`UserWarning`, and the other rows are written.
+
+On a GPU scene, a state tensor that is read into the same buffer at every step,
+and a command or reset tensor that is written from the same buffer, is recorded
+once as a CUDA graph and replayed with one launch from then on. This removes most
+of the per-call cost of a session. Keep such buffers alive and reuse them: a
+recording belongs to its buffer, and a view keeps at most a few of them per
+tensor. Recordings end when the set of simulated objects changes
+(:meth:`~isaaclab_ov.sim.views.OvPhysxView.invalidate` with ``structure=True``)
+and are made again on the following calls. Set
+:attr:`~isaaclab_ov.physics.OvPhysxCfg.use_cuda_graph` to ``False`` to exchange
+all data through sessions; this is also what happens on a CPU scene, and where
+the driver refuses CUDA graph capture.
 
 Ownership, synchronization, and invalidation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Allocate buffers on the binding's required device and match its shape and
-DLPack scalar metadata. State tensors normally use the simulation device, while
+Allocate buffers on the device of the view handle (``binding.device``) with its
+``shape`` and scalar type. State tensors normally use the simulation device, while
 some property tensors are CPU-only. :class:`~isaaclab_ov.sim.views.OvPhysxView`
 validates these requirements and can reinterpret supported flat scalar layouts
 as structured Warp values, but it does not move data between CPU and GPU.
 
 Use ``try_binding_for`` when a tensor type might not apply to the selected
-prims. Reacquire raw bindings and convenience views after reset paths that
-rebuild the stage or runtime, or after teardown. Destroy raw bindings and close
-custom views before they are no longer needed. Manager teardown closes tracked
+prims. Reacquire raw queries and convenience views after reset paths that
+rebuild the stage or runtime, or after teardown. Close raw queries and sessions
+and custom views when they are no longer needed. Manager teardown closes tracked
 ``OvPhysxView`` instances before releasing the runtime, but explicit cleanup
-avoids retaining their bindings for the rest of a long-lived simulation.
+releases their queries sooner in a long-lived simulation.
 
 Authoritative references
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -454,7 +494,7 @@ The generated Isaac Lab reference for
 :class:`~isaaclab_ov.sim.views.OvPhysxView` documents the convenience
 view. The repository metadata pins OvPhysX to a version but does not provide
 a versioned official OvPhysX documentation URL, so inspect the installed
-``TensorType`` and binding metadata at runtime.
+``ovphysx`` package and the shape, dtype and device of the columns at runtime.
 
 .. _status-and-follow-up:
 

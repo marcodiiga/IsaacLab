@@ -168,8 +168,10 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
         if self._pending_setup is not None:
             backend, device, entries = self._pending_setup
             # Native output metadata names the actual bodies, not articulation-root aliases.
-            # Keep these renderer-only bindings out of headless simulation startup.
+            # Keep this renderer-only pose table out of headless simulation startup.
             from ovphysx.types import SimObjectType
+
+            from isaaclab_ov import tensor_types as TT
 
             kinds = (SimObjectType.RIGID_BODY, SimObjectType.ARTICULATION_LINK)
             body_paths = []
@@ -178,7 +180,9 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
                     for group in bodies.groups:
                         body_paths.extend(bodies.dictionary.get_path_strings(group.prim_list))
             if body_paths:
-                backend.rigid_body_view = backend.physx.create_tensor_binding(prim_paths=body_paths)
+                # One pose tensor over every rigid body and articulation link, in that order.
+                view = OvPhysxView(backend.physx, prim_paths=body_paths, device=device)
+                backend.rigid_body_view = view.binding_for(TT.RIGID_BODY_POSE)
             self.setup(backend, device, entries)
             self._pending_setup = None
 
@@ -215,8 +219,9 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
         self._geometry = TimestampedBuffer()
 
         if backend.rigid_body_view is not None and backend.rigid_body_view.count:
-            self._transforms.data.transforms = wp.empty(
-                backend.rigid_body_view.count, dtype=wp.transformf, device=device
+            # A body the engine does not report (simulation disabled on a GPU scene) keeps this pose.
+            self._transforms.data.transforms = wp.full(
+                backend.rigid_body_view.count, wp.transform_identity(), dtype=wp.transformf, device=device
             )
 
         if entries is not None:
@@ -225,6 +230,10 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
     def _setup_deformable_bindings(self, physx, entries: Sequence[DeformableStageEntry], device: str) -> None:
         """Bind exact planned deformables directly into one flat publication buffer."""
         from isaaclab_ov import tensor_types as TT
+        from isaaclab_ov.assets.deformable_object.views import (
+            OvPhysxDeformableBodyView,
+            exported_stage_world_transforms,
+        )
 
         groups = {}
         for entry in entries:
@@ -235,12 +244,16 @@ class OvPhysxSceneDataBackend(SceneDataBackend):
             tensor_type = (
                 TT.DEFORMABLE_SIM_NODAL_POSITION if deformable_type == "volume" else TT.SURFACE_DEFORMABLE_SIM_POSITION
             )
-            view = OvPhysxView(
+            # Node positions are published in world space; the view places each body with the
+            # transform its simulation mesh has on the stage the simulation was created from.
+            view = OvPhysxDeformableBodyView(
                 physx,
                 prim_paths=[entry.root_path for entry in entries],
                 device=device,
                 tensor_types=[tensor_type],
                 eager=True,
+                simulation_nodal_position_type=tensor_type,
+                world_transforms=lambda paths: exported_stage_world_transforms(self._manager._stage_usda, paths),
             )
             by_path = {path: entry for entry in entries for path in (entry.root_path, entry.sim_mesh_path)}
             ordered = [by_path[path] for path in view.prim_paths]
@@ -610,6 +623,8 @@ class OvPhysxManager(PhysicsManager):
             return
         if self.backend is not None and self.backend.physx is not None:
             self.backend.physx.update_articulations_kinematic()
+            # Link poses changed without a write through a view.
+            OvPhysxView.invalidate(self.backend.physx)
             self.kinematics_dirty = False
 
     def step(self) -> None:
@@ -617,7 +632,10 @@ class OvPhysxManager(PhysicsManager):
         if self.backend is None or self.backend.physx is None:
             return
         dt = self.get_physics_dt()
+        # Finish the writes made since the last step, then let the views know state moved on.
+        OvPhysxView.flush(self.backend.physx)
         self.backend.physx.step_sync(dt=dt)
+        OvPhysxView.invalidate(self.backend.physx)
         self.kinematics_dirty = True
         self.update_kinematics()
         self._scene_data_backend.transforms_timestamp += 1
@@ -727,6 +745,7 @@ class OvPhysxManager(PhysicsManager):
             scene.commit()
             operation = self.backend.physx.update_from_ovstage(ordinal, ordinal)
             self.backend.physx.wait_task(operation)
+            OvPhysxView.invalidate(self.backend.physx, structure=True)
 
         # Publish only after successful completion; a failed native update need not be atomic.
         self._gravity = gravity_value
@@ -798,6 +817,7 @@ class OvPhysxManager(PhysicsManager):
             atexit.register(self._close_at_exit)
             self._atexit_registered = True
         self.backend.load(stage_usda, disable_compiled_stage_cache=self._cfg.disable_compiled_stage_cache)
+        OvPhysxView.configure(self.backend.physx, use_cuda_graph=self._cfg.use_cuda_graph)
         logger.info("OvPhysxManager: attached OVStage to ovphysx (device=%s)", ovphysx_device)
 
         for source, targets, transforms, env_ids, _ in native_clones:
